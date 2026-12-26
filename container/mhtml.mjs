@@ -1,6 +1,6 @@
 // Parser for Chrome "Save Page As → Webpage, Single File" captures: MHTML
 // (RFC 2557 multipart/related). Dependency-free, pure functions, no I/O, so it
-// unit-tests with `node --test` on the host; convert-mhtml.mjs does the I/O.
+// unit-tests with `node --test` on the host; server.mjs does the I/O.
 //
 // The buffer is handled as a latin1 string: that mapping is byte-preserving,
 // the multipart framing and transfer encodings are all ASCII, and each part's

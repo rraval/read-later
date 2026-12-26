@@ -7,9 +7,10 @@ import { uploadToDrive, getDriveFile } from "./drive.js";
 // Durable-Object-backed container that turns a URL into a self-contained,
 // offline-readable document (currently an EPUB built by percollate). The class
 // name reflects that responsibility, not the tool: the Worker depends only on the
-// container's HTTP contract (POST /convert {url} -> document bytes + x-filename),
-// so the converter can be swapped out (Dockerfile + container/server.mjs) without
-// touching this binding or needing a Durable Object migration.
+// container's HTTP contract (POST /convert {url} or POST /convert-mhtml <capture>
+// -> document bytes + x-filename), so the converter can be swapped out (Dockerfile +
+// container/server.mjs) without touching this binding or needing a Durable Object
+// migration.
 export class Archiver extends Container {
   defaultPort = 8080;
   sleepAfter = "1m"; // keep warm briefly so bursts reuse a hot Chromium
@@ -23,7 +24,8 @@ export class Archiver extends Container {
 //   users — one row per signed-in Google account (see the OAuth flow): the acting
 //           user's encrypted Drive refresh token and their chosen destination
 //           folder. This is the multi-user credential store.
-//   jobs  — per-URL conversion status, scoped by `owner` (the user's Google sub).
+//   jobs  — per-article conversion status, scoped by `owner` (the user's Google
+//           sub). For an upload, `url` holds the uploaded file's name.
 // Everything lives in one singleton instance (see store()); this low-volume tool
 // never outgrows one DO. Job states: queued -> done | dropped (permanent) |
 // failed (transient error that exhausted every retry).
@@ -381,6 +383,15 @@ async function userCreds(env, user) {
   };
 }
 
+// Upload a successful container response to the user's Drive folder.
+async function saveToDrive(resolved, resp) {
+  const filename = safeName(decodeURIComponent(resp.headers.get("x-filename") || "article.epub"));
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const result = await uploadToDrive(resolved.creds, resolved.folderId, filename, bytes);
+  console.log(`uploaded ${filename} (${bytes.length} bytes) as ${result.id}`);
+  return filename;
+}
+
 const JSON_HEADERS = { "content-type": "application/json" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" };
 
@@ -501,7 +512,7 @@ export default {
     // navigations bounce to /login carrying where they were headed. ---
     const userId = await verifySession(req, env);
     if (!userId) {
-      if (path === "/jobs" || path === "/enqueue" || path === "/folder") {
+      if (path === "/jobs" || path === "/enqueue" || path === "/upload" || path === "/folder") {
         return json({ error: "unauthorized" }, 401);
       }
       // Serve the home page itself (not a redirect) at "/" so Google's OAuth
@@ -581,6 +592,39 @@ export default {
       return json({ ok: true, jobId });
     }
 
+    // Convert an uploaded MHTML capture while the browser waits. Deliberately not
+    // queued: a capture is too big for a queue message, so queueing would mean
+    // storing (and expiring) copies of what are typically login-only pages.
+    // Streaming it straight to the container keeps it off disk here and out of
+    // this isolate's memory. The user is present to see an error and retry, so
+    // only a success is recorded as a job.
+    if (req.method === "POST" && path === "/upload") {
+      const resolved = await userCreds(env, await store(env).getUser(userId));
+      if (!resolved) return json({ error: "no Drive folder chosen (or sign-in expired)" }, 400);
+      try {
+        const resp = await getContainer(env.ARCHIVER).fetch(
+          new Request("http://archiver/convert-mhtml", { method: "POST", body: req.body })
+        );
+        if (!resp.ok) {
+          const detail = (await resp.text()).slice(0, 500);
+          console.error(`upload convert failed: ${resp.status} ${detail}`);
+          return json({ error: detail }, resp.status);
+        }
+        const filename = await saveToDrive(resolved, resp);
+        await store(env).put({
+          id: crypto.randomUUID(),
+          owner: userId,
+          url: (url.searchParams.get("name") || "upload.mhtml").slice(0, 255),
+          state: "done",
+          filename,
+        });
+        return json({ ok: true, filename });
+      } catch (err) {
+        console.error(`upload failed: ${err.stack || err}`);
+        return json({ error: String(err.message || err).slice(0, 500) }, 500);
+      }
+    }
+
     if (req.method === "GET" && path === "/jobs") {
       const jobs = await store(env).list(userId);
       return json(jobs);
@@ -633,10 +677,7 @@ export default {
           throw new Error(`convert failed: ${detail}`);
         }
 
-        const filename = safeName(decodeURIComponent(resp.headers.get("x-filename") || "article.epub"));
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        const result = await uploadToDrive(resolved.creds, resolved.folderId, filename, bytes);
-        console.log(`uploaded ${filename} (${bytes.length} bytes) as ${result.id}`);
+        const filename = await saveToDrive(resolved, resp);
         await store(env).put({ id: jobId, owner: userId, url, state: "done", filename });
         msg.ack();
       } catch (err) {

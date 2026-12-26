@@ -155,6 +155,9 @@ export function renderUI({ origin, clientId, apiKey, appId, folderName }) {
     <input type="url" id="u" placeholder="Paste an article URL…" required autofocus/>
     <button type="submit" id="send" class="btn-primary"${folderName ? "" : " disabled"}>Send</button>
   </form>
+  <p class="muted">Page behind a login? In Chrome, save it as “Webpage, Single File”, then
+  <button type="button" id="upload" class="linkbtn"${folderName ? "" : " disabled"}>upload the .mhtml file</button>.</p>
+  <input type="file" id="file" accept=".mhtml,.mht" hidden/>
   <div id="status"></div>
 
   <h2>Recent</h2>
@@ -165,6 +168,8 @@ export function renderUI({ origin, clientId, apiKey, appId, folderName }) {
     const f = document.getElementById('f');
     const input = document.getElementById('u');
     const send = document.getElementById('send');
+    const upload = document.getElementById('upload');
+    const file = document.getElementById('file');
     const status = document.getElementById('status');
     const list = document.getElementById('jobs');
     const folderEl = document.getElementById('folder');
@@ -260,6 +265,7 @@ export function renderUI({ origin, clientId, apiKey, appId, folderName }) {
         setFolderLine(body.name || doc.name || 'folder');
         hasFolder = true;
         send.disabled = false;
+        upload.disabled = false;
         setupEl.hidden = true;
         input.focus();
       } catch (err) {
@@ -391,6 +397,44 @@ export function renderUI({ origin, clientId, apiKey, appId, folderName }) {
       }
     });
 
+    // Upload a saved page. Unlike /enqueue this converts while we wait (nothing is
+    // stored server-side), so the tab has to stay open until it answers.
+    upload.addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+      const picked = file.files[0];
+      if (!picked) return;
+      clearTimeout(okTimer);
+      status.classList.remove('ok');
+      if (picked.size > 100 * 1000 * 1000) {
+        status.textContent = '✗ That file is over the 100 MB upload limit.';
+        file.value = '';
+        return;
+      }
+      upload.disabled = send.disabled = true;
+      status.textContent = '⏳ Converting ' + picked.name + '… keep this tab open.';
+      try {
+        const r = await fetch('/upload?name=' + encodeURIComponent(picked.name), {
+          method: 'POST',
+          headers: { 'content-type': 'multipart/related' },
+          body: picked,
+        });
+        if (r.status === 401) return toLogin();
+        const body = await r.json().catch(() => ({}));
+        if (r.ok) {
+          status.classList.add('ok');
+          status.textContent = '✓ Saved ' + body.filename;
+          await refresh();
+        } else {
+          status.textContent = '✗ ' + String(body.error || 'Failed: ' + r.status).slice(0, 200);
+        }
+      } catch (err) {
+        status.textContent = '✗ Error: ' + err;
+      } finally {
+        upload.disabled = send.disabled = false;
+        file.value = ''; // so picking the same file again fires change
+      }
+    });
+
     // Pre-fill from a ?url= handed over by the bookmarklet, then strip it so a
     // reload doesn't re-fill. No auto-submit: the explicit Send click is the CSRF
     // defense (the enqueue only happens on a same-origin POST the user triggers).
@@ -417,7 +461,7 @@ export function renderPrivacy() {
     `  <h1>${brand()}</h1>
   <div class="legal">
   <h2>Privacy Policy</h2>
-  <p class="muted">Last updated 7 July 2026</p>
+  <p class="muted">Last updated 26 December 2026</p>
 
   <p>Read Later is a free, open-source, self-hostable tool. This policy describes
   the reference deployment. If you run your own instance, you are the operator of
@@ -437,9 +481,12 @@ export function renderPrivacy() {
     <li><strong>Your chosen folder.</strong> The id and name of the Google Drive
     folder you select as the upload destination.</li>
     <li><strong>Your recent jobs.</strong> For each article you submit we store
-    the URL, its processing state, the resulting filename, and any error message.
+    the URL (or the name of the file you uploaded), its processing state, the resulting filename, and any error message.
     These rows live in per-user storage and are automatically deleted after about
     one week.</li>
+    <li><strong>Not your uploads.</strong> A saved page (.mhtml) you upload is
+    converted while you wait and is not kept afterwards; only the resulting EPUB
+    is saved, to your Drive.</li>
     <li><strong>A session cookie.</strong> A signed, <code>Secure</code>,
     <code>HttpOnly</code>, <code>__Host-</code>-prefixed cookie keeps you logged
     in. There are no analytics, no advertising, and no third-party tracking
@@ -455,7 +502,8 @@ export function renderPrivacy() {
     <li><strong>Google</strong> — sign-in (OAuth) and the Drive API used to
     upload your files.</li>
     <li><strong>The website you submit</strong> — the converter fetches each URL
-    you send directly from its origin server to build the EPUB.</li>
+    you send directly from its origin server to build the EPUB. For an uploaded
+    page, only images missing from the file are fetched this way.</li>
   </ul>
   <p>Data is not sold, rented, or shared beyond what is needed to run the service.</p>
 
@@ -487,14 +535,14 @@ export function renderTerms() {
   <h2>Terms of Use</h2>
   <p class="muted">Last updated 7 July 2026</p>
 
-  <p>Read Later converts web article URLs into EPUB files and uploads them to a
+  <p>Read Later converts web article URLs and saved pages into EPUB files and uploads them to a
   Google Drive folder you choose. Access to the hosted instance is limited to
   allowlisted accounts and intended for personal use. By using it you agree to
   these terms.</p>
 
   <h2>Acceptable use</h2>
   <ul>
-    <li>Only submit URLs you are entitled to access.</li>
+    <li>Only submit URLs and saved pages you are entitled to access.</li>
     <li>Respect copyright and the terms of the websites you convert. You are
     responsible for the content you process and for how you use the resulting
     files.</li>

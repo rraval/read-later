@@ -29,8 +29,8 @@ eligible.
 - `src/drive.js` — Drive upload and folder lookup, per-user credentials.
 - `container/server.mjs`, `Dockerfile` — HTTP server plus the percollate +
   Chromium runtime it shells out to.
-- `container/mhtml.mjs`, `container/convert-mhtml.mjs`, `mhtml2epub` — local
-  MHTML-to-EPUB conversion for pages the crawler can't fetch (see below).
+- `container/mhtml.mjs` — parser for uploaded MHTML captures of pages the crawler
+  can't fetch (see below).
 
 ## Setup
 
@@ -134,15 +134,17 @@ get a Retry button rather than being dropped silently.
 ## Saving pages that need your login
 
 The crawler can't fetch pages behind authentication (paywalls, internal tools).
-For those, capture the page in your browser and convert it locally with Docker:
+For those, upload a capture from your own browser:
 
 1. In Chrome, ⌘S (Save Page As) → format "Webpage, Single File" → a `.mhtml`
    file containing the rendered page plus its images.
-2. `./mhtml2epub page.mhtml` — builds the same container image the deployed
-   pipeline uses and runs percollate on the capture. The EPUB, named after the
-   article title, lands next to the input file.
-3. Put the EPUB in your Drive folder yourself (drag into drive.google.com or a
-   synced folder); this path doesn't touch the Worker or your credentials.
+2. On the dashboard, click "upload the .mhtml file" and keep the tab open until
+   it reports the EPUB was saved to your Drive folder.
+
+The Worker streams the file straight to the container and answers when the EPUB
+is in Drive. There is no queue, stored copy, or automatic retry on this path: if
+it fails, upload again. Files are limited to 100 MB (Cloudflare's request body
+limit on Free and Pro plans).
 
 Unit tests for the MHTML parser run on the host: `node --test container/mhtml.test.mjs`.
 
@@ -150,7 +152,7 @@ Unit tests for the MHTML parser run on the host: `node --test container/mhtml.te
 
 - Paywalled or JS-heavy sites may extract poorly; these are recorded as `dropped`
   so the dashboard tells you rather than retrying forever. For pages that need a
-  login, use the local `./mhtml2epub` flow above.
+  login, upload a saved page as above.
 - New users must pick a Drive folder once before the Send button enables.
 - For local `wrangler dev`, open the app on `localhost` or `127.0.0.1`: the
   session cookie is `Secure` and `__Host-` prefixed, so browsers drop it on other

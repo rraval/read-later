@@ -1,13 +1,15 @@
-// Minimal HTTP server (no deps) that turns a URL into an EPUB with percollate.
-// POST /convert {"url": "..."} -> 200 application/epub+zip, X-Filename header.
+// Minimal HTTP server (no deps) that turns a page into an EPUB with percollate.
+// POST /convert {"url": "..."}       -> 200 application/epub+zip, X-Filename header.
+// POST /convert-mhtml <raw .mhtml>   -> same, for a Chrome single-file capture.
 // Status codes tell the Worker how to treat a failure: 400 bad/blocked request,
-// 422 unconvertible URL (permanent, drop it), 500 transient (retry).
+// 422 unconvertible input (permanent, drop it), 500 transient (retry).
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { extensionForMime, parseMhtml, rewriteReferences } from "./mhtml.mjs";
 
 const execFileP = promisify(execFile);
 const PORT = 8080;
@@ -49,12 +51,14 @@ function isAllowedTarget(urlString) {
   return true;
 }
 
-async function convert(url) {
+// Run percollate in a fresh temp dir and return the EPUB it writes there.
+// `prepare(dir)` returns the input arguments (a URL, or a local file it wrote).
+async function percollate(prepare) {
   const dir = await mkdtemp(join(tmpdir(), "epub-"));
   try {
     // No -o: percollate names the file after the article title, which we reuse
     // as the Drive filename. --no-sandbox is required to run Chromium as root.
-    await execFileP("percollate", ["epub", "--no-sandbox", url], {
+    await execFileP("percollate", ["epub", "--no-sandbox", ...(await prepare(dir))], {
       cwd: dir,
       timeout: CONVERT_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -66,6 +70,71 @@ async function convert(url) {
     return { filename, bytes };
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function convertUrl(url) {
+  return percollate(() => [url]);
+}
+
+// percollate reads the extracted HTML from a local file, but its EPUB step
+// fetches every image over HTTP (node-fetch can't read file paths), so the
+// capture's images are served from memory on an ephemeral localhost port for
+// the duration of the run. Images the capture doesn't contain keep their
+// original remote URLs and are fetched best-effort, exactly like the URL flow.
+async function convertMhtml(input) {
+  const { rootHtml, rootLocation, assets } = parseMhtml(input);
+
+  // Lookup is by exact registered path only: request URLs never touch the
+  // filesystem.
+  const served = new Map();
+  const images = createServer((req, res) => {
+    const asset = served.get(req.url);
+    if (!asset) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": asset.mime, "content-length": asset.bytes.length });
+    res.end(asset.bytes);
+  });
+  await new Promise((done) => images.listen(0, "127.0.0.1", done));
+  const origin = `http://127.0.0.1:${images.address().port}`;
+
+  try {
+    const replacements = assets.map((asset, i) => {
+      const path = `/${i}${extensionForMime(asset.mime)}`;
+      served.set(path, asset);
+      return { from: asset.location, to: origin + path };
+    });
+    return await percollate(async (dir) => {
+      const file = join(dir, "index.html");
+      await writeFile(file, rewriteReferences(rootHtml, replacements));
+      // --url makes the original page the base URL (relative links, byline).
+      return isAllowedTarget(rootLocation) ? ["--url", rootLocation, file] : [file];
+    });
+  } finally {
+    images.close();
+  }
+}
+
+// Run a conversion and write its outcome as the HTTP response.
+async function respond(res, conversion) {
+  try {
+    const { filename, bytes } = await conversion;
+    res.writeHead(200, {
+      "content-type": "application/epub+zip",
+      "x-filename": encodeURIComponent(filename),
+      "content-length": bytes.length,
+    });
+    res.end(bytes);
+  } catch (err) {
+    console.error(err);
+    // A timeout / killed process may be transient (huge page, OOM) -> 500 so
+    // the queue retries. Anything else (unreadable page, no EPUB produced) is
+    // permanent for this input -> 422 so the queue drops it after logging.
+    const transient = err && (err.killed || err.signal || err.code === "ETIMEDOUT");
+    res.writeHead(transient ? 500 : 422, { "content-type": "text/plain" });
+    res.end(String((err && err.message) || err));
   }
 }
 
@@ -90,22 +159,17 @@ const server = createServer(async (req, res) => {
       res.end("invalid or disallowed url");
       return;
     }
+    await respond(res, convertUrl(url));
+    return;
+  }
+  if (req.method === "POST" && req.url === "/convert-mhtml") {
+    const chunks = [];
     try {
-      const { filename, bytes } = await convert(url);
-      res.writeHead(200, {
-        "content-type": "application/epub+zip",
-        "x-filename": encodeURIComponent(filename),
-        "content-length": bytes.length,
-      });
-      res.end(bytes);
-    } catch (err) {
-      // A timeout / killed process may be transient (huge page, OOM) -> 500 so
-      // the queue retries. Anything else (unreadable page, no EPUB produced) is
-      // permanent for this URL -> 422 so the queue drops it after logging.
-      const transient = err && (err.killed || err.signal || err.code === "ETIMEDOUT");
-      res.writeHead(transient ? 500 : 422, { "content-type": "text/plain" });
-      res.end(String(err && err.stack ? err.stack : err));
+      for await (const chunk of req) chunks.push(chunk);
+    } catch {
+      return; // upload aborted: nobody left to answer
     }
+    await respond(res, convertMhtml(Buffer.concat(chunks)));
     return;
   }
   res.writeHead(404).end("not found");
