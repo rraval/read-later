@@ -15,6 +15,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # puppeteer postinstall fetches Chromium.
 RUN npm install -g percollate@4.3.0
 
+# percollate's EPUB template prints the source URL unescaped, so any URL with an
+# "&" yields malformed XHTML that strict readers reject. The grep fails the build
+# if a percollate upgrade changes the template and the patch stops applying.
+RUN f="$(npm root -g)/percollate/templates/epub/OEBPS/content.xhtml" \
+    && sed -i 's/{{item\.url}}/{{item.url | escape}}/g' "$f" \
+    && grep -qF '{{item.url | escape}}' "$f"
+
 WORKDIR /app
 COPY container/server.mjs container/mhtml.mjs ./
 
